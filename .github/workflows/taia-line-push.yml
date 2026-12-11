@@ -1,20 +1,27 @@
 name: TAIA LINE Push
+
 on:
   schedule:
-    - cron: '0 22 * * *'
+       - cron: '0 22 * * *'   
   workflow_dispatch:
+
 jobs:
   push:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
       - name: Install dependencies
         run: pip install requests google-auth google-auth-oauthlib google-api-python-client
+
       - name: Run TAIA LINE Push
         env:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
@@ -23,3 +30,21 @@ jobs:
           MAX_RETRIES: '12'
           RETRY_DELAY: '300'
         run: python taia_push.py
+
+      - name: Keepalive
+        if: always()
+        run: |
+          if [ "$(date -u +%u)" != "1" ]; then
+            echo "not Monday UTC, skip keepalive"
+            exit 0
+          fi
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .keepalive
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .keepalive
+          if git diff --cached --quiet; then
+            echo "keepalive unchanged"
+          else
+            git commit -m "chore: keepalive $(date -u +%Y-%m-%d)"
+            git push
+          fi
