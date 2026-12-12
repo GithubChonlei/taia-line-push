@@ -1,8 +1,6 @@
 name: TAIA LINE Push
 
-on:
-  schedule:
-       - cron: '0 22 * * *'   
+on: 
   workflow_dispatch:
 
 jobs:
