@@ -215,19 +215,21 @@ def main():
 
             payload = {
                 "pdf_url": pdf_url,
-                "html_url": "",
+                "html_url": pdf_url,
                 "title": "TAIA Farmer Daily",
                 "subtitle": "รายงานเกษตรรายวัน",
             }
             r = requests.post(WORKER_URL + "/pdf", json=payload, timeout=20)
-            logger.info(f"Sent to LINE: {r.status_code}")
+            body = (r.text or "").strip()
+            logger.info(f"Worker reply: {r.status_code} | {body[:200]}")
 
-            if r.status_code == 200:
+            # The Worker always answers 200; the real LINE status is inside the body ("ok 200").
+            if r.status_code == 200 and body == "ok 200":
                 save_last_pushed(found["message_id"])
                 logger.info(f"State saved: {found['message_id']}")
                 sys.exit(0)
 
-            logger.warning(f"Worker returned {r.status_code}: {r.text[:200]}")
+            logger.warning(f"LINE rejected the message: {body[:300]}")
 
         except Exception as e:
             logger.warning(f"Attempt {attempt}/{MAX_RETRIES} failed: {e}")
