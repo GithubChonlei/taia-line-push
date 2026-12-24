@@ -5,6 +5,7 @@ import imaplib
 import email
 import time
 import re
+import subprocess
 from email.header import decode_header, make_header
 from datetime import datetime, timezone, timedelta
 import requests
@@ -14,10 +15,12 @@ GMAIL_APP_PASS = os.environ.get("GMAIL_APP_PASS")
 WORKER_URL = os.environ.get("WORKER_URL")
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "12"))
 RETRY_DELAY = int(os.environ.get("RETRY_DELAY", "300"))
+REPO = os.environ.get("GITHUB_REPOSITORY", "GithubChonlei/taia-line-push")
 BKK_TZ = timezone(timedelta(hours=7))
 
 STATE_FILE = ".last_taia_push"
 SUBJECT_TAG = "[TAIA-REPORT]"
+PDF_DIR = "pdf"
 
 
 def create_logger():
@@ -81,16 +84,27 @@ def find_latest_report(mail):
     return candidates[-1]
 
 
-def fetch_email_html(mail, msg_id):
+def get_pdf_attachment(mail, msg_id):
+    """Download the first PDF attachment. Returns (filename, bytes) or (None, None)."""
     status, data = mail.fetch(msg_id, "(RFC822)")
-    if status != "OK":
-        return ""
+    if status != "OK" or not data or not data[0]:
+        return None, None
     raw = data[0][1]
     msg = email.message_from_bytes(raw)
     for part in msg.walk():
-        if part.get_content_type() == "text/html":
-            return part.get_payload(decode=True).decode("utf-8", errors="replace")
-    return ""
+        fn = part.get_filename()
+        if not fn:
+            continue
+        try:
+            fn = str(make_header(decode_header(fn)))
+        except Exception:
+            pass
+        if not fn.lower().endswith(".pdf"):
+            continue
+        payload = part.get_payload(decode=True)
+        if payload:
+            return fn, payload
+    return None, None
 
 
 def load_last_pushed():
@@ -104,6 +118,52 @@ def load_last_pushed():
 def save_last_pushed(message_id):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         f.write(message_id)
+
+
+def _git(args, check=False):
+    return subprocess.run(
+        ["git"] + args, capture_output=True, text=True, check=check
+    )
+
+
+def publish_pdf(pdf_name, pdf_bytes):
+    """Commit the PDF into the repo and return its public raw URL."""
+    safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', pdf_name)
+    os.makedirs(PDF_DIR, exist_ok=True)
+    path = os.path.join(PDF_DIR, safe_name)
+    with open(path, "wb") as f:
+        f.write(pdf_bytes)
+
+    _git(["config", "user.name", "github-actions[bot]"])
+    _git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+    _git(["add", path])
+
+    c = _git(["commit", "-m", f"chore: add {safe_name}"])
+    out = (c.stdout or "") + (c.stderr or "")
+    if c.returncode != 0 and "nothing to commit" not in out:
+        raise RuntimeError(f"git commit failed: {out.strip()[:300]}")
+
+    p = _git(["push"])
+    if p.returncode != 0:
+        _git(["pull", "--rebase", "origin", "main"])
+        p = _git(["push"])
+        if p.returncode != 0:
+            raise RuntimeError(f"git push failed: {((p.stdout or '') + (p.stderr or '')).strip()[:300]}")
+
+    return f"https://raw.githubusercontent.com/{REPO}/main/{path}"
+
+
+def wait_public(url, tries=10, delay=6):
+    for i in range(tries):
+        try:
+            r = requests.head(url, timeout=10, allow_redirects=True)
+            if r.status_code == 200:
+                return True
+            logging.info(f"raw check {i + 1}/{tries}: {r.status_code}")
+        except Exception as e:
+            logging.info(f"raw check {i + 1}/{tries}: {e}")
+        time.sleep(delay)
+    return False
 
 
 def main():
@@ -136,44 +196,47 @@ def main():
                 mail.logout()
                 sys.exit(0)
 
-            html = fetch_email_html(mail, found["id"])
+            pdf_name, pdf_bytes = get_pdf_attachment(mail, found["id"])
             mail.logout()
 
-            if not html:
-                logger.warning("No HTML content in email")
+            if not pdf_bytes:
+                logger.warning("No PDF attachment in email")
                 if attempt < MAX_RETRIES:
                     time.sleep(RETRY_DELAY)
                 continue
 
-            urls = re.findall(r'https://[^\s"<>\']+', html)
-            if not urls:
-                logger.warning("No URL found in email")
-                if attempt < MAX_RETRIES:
-                    time.sleep(RETRY_DELAY)
-                continue
+            logger.info(f"PDF attachment: {pdf_name} ({len(pdf_bytes)} bytes)")
+
+            pdf_url = publish_pdf(pdf_name, pdf_bytes)
+            logger.info(f"PDF published: {pdf_url}")
+
+            if not wait_public(pdf_url):
+                raise RuntimeError("PDF raw URL not reachable yet")
 
             payload = {
-                "pdf_url": urls[0],
-                "html_url": urls[1] if len(urls) > 1 else "",
+                "pdf_url": pdf_url,
+                "html_url": "",
                 "title": "TAIA Farmer Daily",
                 "subtitle": "รายงานเกษตรรายวัน",
             }
-            r = requests.post(WORKER_URL + "/pdf", json=payload, timeout=15)
-            logger.info(f"Sent to LINE: {r.status_code}, PDF: {urls[0]}")
+            r = requests.post(WORKER_URL + "/pdf", json=payload, timeout=20)
+            logger.info(f"Sent to LINE: {r.status_code}")
 
             if r.status_code == 200:
                 save_last_pushed(found["message_id"])
                 logger.info(f"State saved: {found['message_id']}")
+                sys.exit(0)
 
-            sys.exit(0)
+            logger.warning(f"Worker returned {r.status_code}: {r.text[:200]}")
 
         except Exception as e:
             logger.warning(f"Attempt {attempt}/{MAX_RETRIES} failed: {e}")
-            if attempt < MAX_RETRIES:
-                logger.info(f"Retry in {RETRY_DELAY}s...")
-                time.sleep(RETRY_DELAY)
 
-    logger.error("Report not found after all retries")
+        if attempt < MAX_RETRIES:
+            logger.info(f"Retry in {RETRY_DELAY}s...")
+            time.sleep(RETRY_DELAY)
+
+    logger.error("Push failed after all retries")
     sys.exit(1)
 
 
