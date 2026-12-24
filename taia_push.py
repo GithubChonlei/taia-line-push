@@ -5,6 +5,7 @@ import imaplib
 import email
 import time
 import re
+from email.header import decode_header, make_header
 from datetime import datetime, timezone, timedelta
 import requests
 
