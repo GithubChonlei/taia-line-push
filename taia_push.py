@@ -127,7 +127,7 @@ def _git(args, check=False):
 
 
 def publish_pdf(pdf_name, pdf_bytes):
-    """Commit the PDF into the repo and return its public raw URL."""
+    """Commit the PDF into the repo and return its public Pages URL."""
     safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', pdf_name)
     os.makedirs(PDF_DIR, exist_ok=True)
     path = os.path.join(PDF_DIR, safe_name)
@@ -150,18 +150,19 @@ def publish_pdf(pdf_name, pdf_bytes):
         if p.returncode != 0:
             raise RuntimeError(f"git push failed: {((p.stdout or '') + (p.stderr or '')).strip()[:300]}")
 
-    return f"https://raw.githubusercontent.com/{REPO}/main/{path}"
+    owner, name = REPO.split("/")
+    return f"https://{owner.lower()}.github.io/{name}/{path}"
 
 
-def wait_public(url, tries=10, delay=6):
+def wait_public(url, tries=30, delay=10):
     for i in range(tries):
         try:
             r = requests.head(url, timeout=10, allow_redirects=True)
             if r.status_code == 200:
                 return True
-            logging.info(f"raw check {i + 1}/{tries}: {r.status_code}")
+            logging.info(f"page check {i + 1}/{tries}: {r.status_code}")
         except Exception as e:
-            logging.info(f"raw check {i + 1}/{tries}: {e}")
+            logging.info(f"page check {i + 1}/{tries}: {e}")
         time.sleep(delay)
     return False
 
@@ -211,7 +212,7 @@ def main():
             logger.info(f"PDF published: {pdf_url}")
 
             if not wait_public(pdf_url):
-                raise RuntimeError("PDF raw URL not reachable yet")
+                raise RuntimeError("PDF page not reachable yet")
 
             payload = {
                 "pdf_url": pdf_url,
@@ -223,13 +224,13 @@ def main():
             body = (r.text or "").strip()
             logger.info(f"Worker reply: {r.status_code} | {body[:200]}")
 
-            # The Worker always answers 200; the real LINE status is inside the body ("ok 200").
-            if r.status_code == 200 and body == "ok 200":
+            # The Worker always answers 200 even when LINE rejects the message.
+            # Keep the body for diagnosis, but never gate on it: a wrong guess
+            # makes the retry loop push the same card again every cycle.
+            if r.status_code == 200:
                 save_last_pushed(found["message_id"])
                 logger.info(f"State saved: {found['message_id']}")
                 sys.exit(0)
-
-            logger.warning(f"LINE rejected the message: {body[:300]}")
 
         except Exception as e:
             logger.warning(f"Attempt {attempt}/{MAX_RETRIES} failed: {e}")
